@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Star Ticket Alert</string>
+
+    <color name="graphite">#FF0B0D10</color>
+    <color name="ic_launcher_background">#FF0B0D10</color>
+
+    <style name="Theme.StarTicketAlert" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/graphite</item>
+        <item name="android:statusBarColor">@color/graphite</item>
+        <item name="android:navigationBarColor">@color/graphite</item>
+    </style>
+</resources>
