@@ -1,0 +1,55 @@
+name: Build Star Ticket Alert APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "StarTicketAlert/**"
+      - ".github/workflows/star-ticket-alert.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: StarTicketAlert
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # No Gradle wrapper JAR is committed, so install a pinned Gradle that AGP 8.5 supports.
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Check Supabase build secrets
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::warning::SUPABASE_URL / SUPABASE_ANON_KEY repository secrets are not set. The APK will build but the app will show 'not configured'."
+          else
+            echo "Supabase build secrets found."
+          fi
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace assembleDebug
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: star-ticket-alert-debug-apk
+          path: StarTicketAlert/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
