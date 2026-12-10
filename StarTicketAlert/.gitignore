@@ -1,0 +1,15 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.jks
+*.keystore
+.DS_Store
+supabase/.temp/
+supabase/.branches/
+.env
