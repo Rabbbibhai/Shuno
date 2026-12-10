@@ -1,16 +1,26 @@
 // Star Ticket Alert - the ONE website checker (single source of truth).
 // Invoked once per minute by pg_cron (via pg_net). Auth: x-cron-secret header.
+// Checks every movie in MOVIES SEQUENTIALLY (never two requests to the same page at once).
 //
-//   POST /functions/v1/check-tickets            -> normal run (writes only when useful)
-//   POST /functions/v1/check-tickets?dry_run=1  -> fetch + detect, return diagnostics, NO writes
+//   POST /functions/v1/check-tickets                         -> normal run (writes only when useful)
+//   POST /functions/v1/check-tickets?dry_run=1[&movie=<id>]  -> fetch + detect, NO writes
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 import { detect, type Detection } from "./detector.ts";
 
-const MOVIE_ID = "avengers-doomsday";
-const MOVIE_URL = "https://starcineplex.com/movies/avengers-doomsday";
-const UA = "StarTicketAlert/1.0 (personal availability monitor; 1 request/min)";
-const HEARTBEAT_MINUTES = 5; // unchanged checks refresh last_checked_at at most this often
-const MIN_GAP_MS = 45_000; // never hit the site more often than this
+interface Movie {
+  id: string;
+  url: string;
+  titleRe: RegExp;
+}
+
+const MOVIES: Movie[] = [
+  { id: "avengers-doomsday", url: "https://starcineplex.com/movies/avengers-doomsday", titleRe: /doomsday/i },
+  { id: "dune-part-three", url: "https://starcineplex.com/movies/dune-part-three", titleRe: /dune/i },
+];
+
+const UA = "StarTicketAlert/1.0 (personal availability monitor; 1 request/min per page)";
+const HEARTBEAT_MINUTES = 5;
+const MIN_GAP_MS = 45_000;
 const FETCH_TIMEOUT_MS = 7_000;
 const MAX_BODY_BYTES = 2_000_000;
 
@@ -22,22 +32,28 @@ const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SE
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
-// In-memory cache: survives between invocations while the isolate is warm.
-const mem = {
-  running: false,
-  loaded: false,
-  lastRunMs: 0,
-  lastWriteMs: 0,
-  backoffUntilMs: 0,
-  backoffCount: 0,
-  failCount: 0,
-  count403: 0,
-  needsRecovery: false,
-  etag: null as string | null,
-  lastModified: null as string | null,
-  last: null as Detection | null, // last valid detection (we never keep the HTML)
-  lastSig: null as string | null,
-};
+// In-memory per-movie cache: survives between invocations while the isolate is warm.
+function newMem() {
+  return {
+    lastRunMs: 0,
+    lastWriteMs: 0,
+    backoffUntilMs: 0,
+    backoffCount: 0,
+    failCount: 0,
+    count403: 0,
+    needsRecovery: false,
+    etag: null as string | null,
+    lastModified: null as string | null,
+    last: null as Detection | null, // last valid detection (HTML is never kept)
+    lastSig: null as string | null,
+  };
+}
+type Mem = ReturnType<typeof newMem>;
+const mems = new Map<string, Mem>(MOVIES.map((m) => [m.id, newMem()]));
+let running = false;
+let loadedAll = false;
+
+type Out = Record<string, unknown>;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -53,32 +69,41 @@ Deno.serve(async (req) => {
   if (!CRON_SECRET || !safeEq(req.headers.get("x-cron-secret") ?? "", CRON_SECRET)) {
     return json({ error: "unauthorized" }, 401);
   }
-  const dryRun = new URL(req.url).searchParams.get("dry_run") === "1";
-  if (mem.running) return json({ skipped: "in_progress" }, 202); // never parallel
-  if (!dryRun && Date.now() - mem.lastRunMs < MIN_GAP_MS) return json({ skipped: "too_soon" }, 202);
+  const url = new URL(req.url);
+  const dryRun = url.searchParams.get("dry_run") === "1";
+  const only = url.searchParams.get("movie");
+  if (running) return json({ skipped: "in_progress" }, 202); // never parallel
 
-  mem.running = true;
+  running = true;
   try {
-    return dryRun ? await dryRunCheck() : await run();
-  } catch (e) {
-    console.error("check failed:", String(e));
-    return json({ ok: false }, 500);
+    if (!dryRun) await loadAll();
+    const results: Record<string, Out> = {};
+    for (const movie of MOVIES) {
+      if (only && movie.id !== only) continue;
+      try {
+        results[movie.id] = dryRun ? await dryRunCheck(movie) : await run(movie, mems.get(movie.id)!);
+      } catch (e) {
+        console.error(`check failed (${movie.id}):`, String(e));
+        results[movie.id] = { ok: false };
+      }
+    }
+    return json(results);
   } finally {
-    mem.running = false;
+    running = false;
   }
 });
 
-async function fetchPage(conditional: boolean): Promise<{ res: Response; text: string | null }> {
+async function fetchPage(movie: Movie, s: Mem | null): Promise<{ res: Response; text: string | null }> {
   const headers: Record<string, string> = { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" };
-  if (conditional && mem.last) {
-    if (mem.etag) headers["If-None-Match"] = mem.etag;
-    if (mem.lastModified) headers["If-Modified-Since"] = mem.lastModified;
+  if (s && s.last) {
+    if (s.etag) headers["If-None-Match"] = s.etag;
+    if (s.lastModified) headers["If-Modified-Since"] = s.lastModified;
   }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(MOVIE_URL, { headers, signal: ctl.signal, redirect: "follow" });
-    const host = new URL(res.url || MOVIE_URL).hostname;
+    const res = await fetch(movie.url, { headers, signal: ctl.signal, redirect: "follow" });
+    const host = new URL(res.url || movie.url).hostname;
     if (!/(^|\.)starcineplex\.com$/i.test(host)) throw new Error("redirected off-site");
     const len = Number(res.headers.get("content-length") ?? 0);
     if (res.status === 200 && len > MAX_BODY_BYTES) throw new Error("body too large");
@@ -90,145 +115,139 @@ async function fetchPage(conditional: boolean): Promise<{ res: Response; text: s
   }
 }
 
-async function dryRunCheck(): Promise<Response> {
+async function dryRunCheck(movie: Movie): Promise<Out> {
   try {
-    const { res, text } = await fetchPage(false);
-    const d = text ? detect(text, MOVIE_URL, { bookRegex }) : null;
-    return json({
-      dry_run: true,
-      http_status: res.status,
-      bytes: text?.length ?? 0,
-      detection: d,
-      note: "No database writes were made.",
-    });
+    const { res, text } = await fetchPage(movie, null);
+    const d = text ? detect(text, movie.url, { bookRegex, titleRegex: movie.titleRe }) : null;
+    return { dry_run: true, http_status: res.status, bytes: text?.length ?? 0, detection: d, note: "No database writes were made." };
   } catch (e) {
-    return json({ dry_run: true, error: String(e) }, 502);
+    return { dry_run: true, error: String(e) };
   }
 }
 
-async function run(): Promise<Response> {
-  if (!mem.loaded) await loadState();
-  const now = Date.now();
-  if (now < mem.backoffUntilMs) {
-    return json({ skipped: "backoff", until: new Date(mem.backoffUntilMs).toISOString() });
+async function loadAll(): Promise<void> {
+  if (loadedAll) return;
+  const { data, error } = await sb
+    .from("movie_state")
+    .select("id,status,showtimes,booking_url,backoff_until,backoff_count,monitoring_status")
+    .in("id", MOVIES.map((m) => m.id));
+  if (error) {
+    console.error("loadAll:", error.message);
+    return;
   }
-  mem.lastRunMs = now;
+  loadedAll = true;
+  for (const row of data ?? []) {
+    const s = mems.get(row.id);
+    if (!s) continue;
+    s.backoffUntilMs = row.backoff_until ? Date.parse(row.backoff_until) : 0;
+    s.backoffCount = row.backoff_count ?? 0;
+    s.needsRecovery = row.monitoring_status !== "ok";
+    s.lastSig = JSON.stringify([row.status, row.showtimes, row.booking_url]);
+  }
+}
+
+async function run(movie: Movie, s: Mem): Promise<Out> {
+  const now = Date.now();
+  if (now < s.backoffUntilMs) return { skipped: "backoff", until: new Date(s.backoffUntilMs).toISOString() };
+  if (now - s.lastRunMs < MIN_GAP_MS) return { skipped: "too_soon" };
+  s.lastRunMs = now;
 
   let res: Response;
   let text: string | null;
   try {
-    ({ res, text } = await fetchPage(true));
+    ({ res, text } = await fetchPage(movie, s));
   } catch (e) {
-    return await softFailure(`network:${String(e).slice(0, 60)}`);
+    return await softFailure(movie, s, `network:${String(e).slice(0, 60)}`);
   }
 
-  if (res.status === 304 && mem.last) return await success(mem.last, "not_modified");
-  if (res.status === 429) return await rateLimited(res);
-  if (res.status === 403) return await forbidden();
-  if (res.status !== 200 || text === null) return await softFailure(`http_${res.status}`);
+  if (res.status === 304 && s.last) return await success(movie, s, s.last, "not_modified");
+  if (res.status === 429) return await rateLimited(movie, s, res);
+  if (res.status === 403) return await forbidden(movie, s);
+  if (res.status !== 200 || text === null) return await softFailure(movie, s, `http_${res.status}`);
 
-  const d = detect(text, MOVIE_URL, { bookRegex });
-  if (d.blocked) return await forbidden(); // captcha / challenge: stop, never bypass
-  if (d.status === "unknown") return await softFailure("layout_unrecognised");
+  const d = detect(text, movie.url, { bookRegex, titleRegex: movie.titleRe });
+  if (d.blocked) return await forbidden(movie, s); // captcha / challenge: stop, never bypass
+  if (d.status === "unknown") return await softFailure(movie, s, "layout_unrecognised");
 
-  mem.etag = res.headers.get("etag");
-  mem.lastModified = res.headers.get("last-modified");
-  return await success(d, "fetched");
+  s.etag = res.headers.get("etag");
+  s.lastModified = res.headers.get("last-modified");
+  return await success(movie, s, d, "fetched");
 }
 
-async function loadState(): Promise<void> {
-  const { data, error } = await sb
-    .from("movie_state")
-    .select("status,showtimes,booking_url,backoff_until,backoff_count,monitoring_status")
-    .eq("id", MOVIE_ID)
-    .maybeSingle();
-  if (error) {
-    console.error("loadState:", error.message);
-    return;
-  }
-  mem.loaded = true;
-  if (data) {
-    mem.backoffUntilMs = data.backoff_until ? Date.parse(data.backoff_until) : 0;
-    mem.backoffCount = data.backoff_count ?? 0;
-    mem.needsRecovery = data.monitoring_status !== "ok";
-    mem.lastSig = JSON.stringify([data.status, data.showtimes, data.booking_url]);
-  }
-}
-
-async function success(d: Detection, kind: string): Promise<Response> {
-  mem.failCount = 0;
-  mem.count403 = 0;
-  mem.backoffCount = 0;
-  mem.backoffUntilMs = 0;
-  mem.last = d;
+async function success(movie: Movie, s: Mem, d: Detection, kind: string): Promise<Out> {
+  s.failCount = 0;
+  s.count403 = 0;
+  s.backoffCount = 0;
+  s.backoffUntilMs = 0;
+  s.last = d;
 
   const sig = JSON.stringify([d.status, d.showtimes, d.bookingUrl]);
   const now = Date.now();
-  const due = sig !== mem.lastSig || mem.needsRecovery || now - mem.lastWriteMs >= HEARTBEAT_MINUTES * 60_000;
-  if (!due) return json({ ok: true, status: d.status, kind, wrote: "none" }); // zero DB traffic
+  const due = sig !== s.lastSig || s.needsRecovery || now - s.lastWriteMs >= HEARTBEAT_MINUTES * 60_000;
+  if (!due) return { ok: true, status: d.status, kind, wrote: "none" }; // zero DB traffic
 
   const { data, error } = await sb.rpc("apply_check", {
-    p_id: MOVIE_ID,
+    p_id: movie.id,
     p_status: d.status,
     p_showtimes: d.showtimes,
     p_booking_url: d.bookingUrl,
     p_heartbeat_minutes: HEARTBEAT_MINUTES,
   });
   if (error) {
-    console.error("apply_check:", error.message);
-    return json({ ok: false }, 502);
+    console.error("apply_check:", movie.id, error.message);
+    return { ok: false };
   }
-  mem.lastSig = sig;
-  mem.lastWriteMs = now;
-  mem.needsRecovery = false;
-  if (data?.written === "changed") console.log("availability changed ->", d.status, "event", data.event_id);
-  return json({ ok: true, status: d.status, kind, wrote: data?.written ?? "none" });
+  s.lastSig = sig;
+  s.lastWriteMs = now;
+  s.needsRecovery = false;
+  if (data?.written === "changed") console.log(movie.id, "availability changed ->", d.status, "event", data.event_id);
+  return { ok: true, status: d.status, kind, wrote: data?.written ?? "none" };
 }
 
-async function persistFailure(status: "degraded" | "rate_limited" | "blocked", seconds: number, count: number) {
-  mem.backoffUntilMs = Date.now() + seconds * 1000;
-  mem.backoffCount = count;
-  mem.needsRecovery = true;
+async function persistFailure(movie: Movie, s: Mem, status: "degraded" | "rate_limited" | "blocked", seconds: number, count: number) {
+  s.backoffUntilMs = Date.now() + seconds * 1000;
+  s.backoffCount = count;
+  s.needsRecovery = true;
   const { error } = await sb.rpc("record_failure", {
-    p_id: MOVIE_ID,
+    p_id: movie.id,
     p_monitoring_status: status,
-    p_backoff_until: new Date(mem.backoffUntilMs).toISOString(),
+    p_backoff_until: new Date(s.backoffUntilMs).toISOString(),
     p_backoff_count: count,
   });
-  if (error) console.error("record_failure:", error.message);
-  console.warn(`monitoring ${status}; backing off ${seconds}s`);
+  if (error) console.error("record_failure:", movie.id, error.message);
+  console.warn(`${movie.id}: monitoring ${status}; backing off ${seconds}s`);
 }
 
 // Errors never change availability: the last valid state stays untouched in the database.
-async function softFailure(reason: string): Promise<Response> {
-  mem.failCount++;
-  if (mem.failCount >= 3) {
-    const n = mem.failCount - 2; // 1,2,3,... -> 120s, 240s, 480s, capped at 600s
-    await persistFailure("degraded", Math.min(60 * 2 ** n, 600), mem.failCount);
+async function softFailure(movie: Movie, s: Mem, reason: string): Promise<Out> {
+  s.failCount++;
+  if (s.failCount >= 3) {
+    const n = s.failCount - 2; // 120s, 240s, 480s, capped at 600s
+    await persistFailure(movie, s, "degraded", Math.min(60 * 2 ** n, 600), s.failCount);
   }
-  return json({ ok: false, reason, failures: mem.failCount });
+  return { ok: false, reason, failures: s.failCount };
 }
 
-async function rateLimited(res: Response): Promise<Response> {
+async function rateLimited(movie: Movie, s: Mem, res: Response): Promise<Out> {
   await res.body?.cancel();
-  const n = ++mem.backoffCount;
+  const n = ++s.backoffCount;
   const ra = res.headers.get("retry-after");
-  let seconds = Math.min(60 * 2 ** (n - 1), 3600); // exponential: 60s, 2m, 4m ... max 1h
+  let seconds = Math.min(60 * 2 ** (n - 1), 3600); // exponential, max 1h
   if (ra) {
     const asNum = Number(ra);
     const asDate = Date.parse(ra);
     if (Number.isFinite(asNum)) seconds = Math.max(seconds, Math.min(asNum, 3600));
     else if (Number.isFinite(asDate)) seconds = Math.max(seconds, Math.min((asDate - Date.now()) / 1000, 3600));
   }
-  await persistFailure("rate_limited", Math.ceil(seconds), n);
-  return json({ ok: false, reason: "http_429", backoff_seconds: Math.ceil(seconds) });
+  await persistFailure(movie, s, "rate_limited", Math.ceil(seconds), n);
+  return { ok: false, reason: "http_429", backoff_seconds: Math.ceil(seconds) };
 }
 
-async function forbidden(): Promise<Response> {
-  mem.count403++;
-  if (mem.count403 >= 3) {
-    await persistFailure("blocked", 3600, mem.count403); // pause automated requests for 1 hour
-    return json({ ok: false, reason: "blocked_paused_1h" });
+async function forbidden(movie: Movie, s: Mem): Promise<Out> {
+  s.count403++;
+  if (s.count403 >= 3) {
+    await persistFailure(movie, s, "blocked", 3600, s.count403); // pause this page for 1 hour
+    return { ok: false, reason: "blocked_paused_1h" };
   }
-  return json({ ok: false, reason: "http_403", count: mem.count403 });
+  return { ok: false, reason: "http_403", count: s.count403 };
 }
