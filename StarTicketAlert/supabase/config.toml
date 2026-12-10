@@ -1,0 +1,5 @@
+project_id = "star-ticket-alert"
+
+[functions.check-tickets]
+# Called by pg_cron with an x-cron-secret header (checked inside the function), not a user JWT.
+verify_jwt = false
