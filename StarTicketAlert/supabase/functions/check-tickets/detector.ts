@@ -16,6 +16,8 @@ export interface Detection {
 
 export interface DetectOptions {
   bookRegex?: RegExp;
+  /** Text that must appear on the page for it to be recognised as the right movie. */
+  titleRegex?: RegExp;
 }
 
 const ALLOWED_HOST = /(^|\.)starcineplex\.com$/i;
@@ -73,7 +75,7 @@ function collectStrings(node: unknown, out: string[]): void {
 export function detect(html: string, baseUrl: string, opts: DetectOptions = {}): Detection {
   const signals: string[] = [];
   const bookRe = opts.bookRegex ?? DEFAULT_BOOK_TEXT;
-  const titleOk = /doomsday/i.test(html);
+  const titleOk = (opts.titleRegex ?? /doomsday/i).test(html);
 
   if (CHALLENGE.test(html) && !titleOk) {
     return { status: "unknown", showtimes: [], bookingUrl: null, signals: ["challenge_page"], blocked: true };
