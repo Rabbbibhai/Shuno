@@ -68,11 +68,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.startickets.alert.BuildConfig
 import com.startickets.alert.Config
 import com.startickets.alert.MainViewModel
+import com.startickets.alert.MovieDef
+import com.startickets.alert.MovieStatus
 import com.startickets.alert.Notifier
 import com.startickets.alert.Snapshot
 import kotlinx.coroutines.delay
@@ -85,9 +86,8 @@ enum class UiStatus(val label: String) {
     Unavailable("Website Unavailable"),
 }
 
-fun deriveStatus(s: Snapshot, monitoring: Boolean, now: Long): UiStatus {
+fun deriveStatus(s: Snapshot, m: MovieStatus?, monitoring: Boolean, now: Long): UiStatus {
     if (s.checking) return UiStatus.Checking
-    val m = s.movie
     if (m != null && m.isAvailable) return UiStatus.Available
     if (!monitoring) return UiStatus.Paused
     if (m == null) return if (s.networkError != null) UiStatus.Unavailable else UiStatus.Checking
@@ -140,7 +140,6 @@ fun AppRoot(vm: MainViewModel) {
     }
     LaunchedEffect(Unit) { askNotificationPermission() }
 
-    val status = deriveStatus(snap, monitoring, now)
     val openUrl: (String) -> Unit = { url ->
         ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
@@ -177,14 +176,14 @@ fun AppRoot(vm: MainViewModel) {
                 HomeScreen(
                     snap = snap,
                     monitoring = monitoring,
-                    status = status,
                     now = now,
                     onStart = { askNotificationPermission(); vm.startMonitoring() },
                     onStop = vm::stopMonitoring,
                     onCheck = vm::checkNow,
-                    onOpen = {
-                        val m = snap.movie
-                        openUrl(if (m != null && m.isAvailable) Notifier.safeBookingUrl(m.bookingUrl) else Config.MOVIE_URL)
+                    onOpen = { def, m ->
+                        openUrl(
+                            if (m != null && m.isAvailable) Notifier.safeBookingUrl(m.bookingUrl, def.url) else def.url
+                        )
                     },
                 )
             } else {
@@ -219,27 +218,34 @@ fun AppRoot(vm: MainViewModel) {
 private fun HomeScreen(
     snap: Snapshot,
     monitoring: Boolean,
-    status: UiStatus,
     now: Long,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onCheck: () -> Unit,
-    onOpen: () -> Unit,
+    onOpen: (MovieDef, MovieStatus?) -> Unit,
 ) {
-    val movie = snap.movie
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Poster()
-        StatusCard(status, snap, monitoring)
+        Config.MOVIES.forEach { def ->
+            val movie = snap.movie(def.id)
+            val status = deriveStatus(snap, movie, monitoring, now)
+            Poster(def.title)
+            StatusCard(status, movie)
+            OutlinedButton(onClick = { onOpen(def, movie) }, modifier = Modifier.fillMaxWidth()) {
+                Text("Open Star Cineplex — ${def.title}")
+            }
+        }
 
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(24.dp),
         ) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                InfoRow("Last successful check", ago(movie?.lastCheckedAtMs, now))
+                Config.MOVIES.forEach { def ->
+                    InfoRow("${def.title}: last successful check", ago(snap.movie(def.id)?.lastCheckedAtMs, now))
+                }
                 InfoRow("Monitoring", if (monitoring) "Active · every 60 s" else "Paused")
                 InfoRow("App last synced", if (snap.lastAppCheckMs == 0L) "—" else ago(snap.lastAppCheckMs, now))
                 Text(
@@ -275,39 +281,38 @@ private fun HomeScreen(
             Spacer(Modifier.width(8.dp))
             Text("Check Now")
         }
-        OutlinedButton(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
-            Text("Open Star Cineplex")
-        }
     }
 }
 
 @Composable
-private fun Poster() {
+private fun Poster(title: String) {
     val shape = RoundedCornerShape(28.dp)
+    val parts = title.uppercase().split(": ", limit = 2)
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .aspectRatio(1.6f)
+            .aspectRatio(2.1f)
             .clip(shape)
             .background(Brush.linearGradient(listOf(Color(0xFF001F2B), Color(0xFF004A63), Palette.Black)))
             .border(1.dp, Palette.Outline, shape),
         contentAlignment = Alignment.BottomStart,
     ) {
-        Column(Modifier.padding(24.dp)) {
-            Text("AVENGERS", fontSize = 34.sp, fontWeight = FontWeight.Black, letterSpacing = 6.sp, color = Color.White)
-            Text("DOOMSDAY", fontSize = 34.sp, fontWeight = FontWeight.Black, letterSpacing = 6.sp, color = Palette.Cyan)
-            Spacer(Modifier.size(6.dp))
+        Column(Modifier.padding(20.dp)) {
+            Text(parts[0], fontSize = 28.sp, fontWeight = FontWeight.Black, letterSpacing = 5.sp, color = Color.White)
+            if (parts.size > 1) {
+                Text(parts[1], fontSize = 28.sp, fontWeight = FontWeight.Black, letterSpacing = 5.sp, color = Palette.Cyan)
+            }
+            Spacer(Modifier.size(4.dp))
             Text("Star Cineplex · ticket watch", style = MaterialTheme.typography.bodySmall, color = Palette.Muted)
         }
     }
 }
 
 @Composable
-private fun StatusCard(status: UiStatus, snap: Snapshot, monitoring: Boolean) {
+private fun StatusCard(status: UiStatus, movie: MovieStatus?) {
     val color by animateColorAsState(statusColor(status), animationSpec = tween(400), label = "statusColor")
-    val movie = snap.movie
     val detail = when (status) {
-        UiStatus.Available -> "Tickets are on sale. Tap Open Star Cineplex to book."
+        UiStatus.Available -> "Tickets are on sale. Tap the button below to book."
         UiStatus.ComingSoon -> "Not on sale yet. You'll be notified the moment it is."
         UiStatus.Checking -> "Contacting the server…"
         UiStatus.Paused -> "Start monitoring to get alerts." +
@@ -366,6 +371,7 @@ private fun SettingsScreen(
                 SwitchRow("Monitoring", "Poll the backend every 60 seconds", monitoring, onMonitoring)
                 SwitchRow("Notifications", "Alert when tickets become available", notificationsOn, onNotifications)
                 InfoRow("Polling interval", "60 seconds")
+                InfoRow("Movies watched", Config.MOVIES.size.toString())
                 InfoRow("App version", BuildConfig.VERSION_NAME)
             }
         }
