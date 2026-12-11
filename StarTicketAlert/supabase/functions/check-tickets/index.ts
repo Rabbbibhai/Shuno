@@ -140,7 +140,9 @@ async function loadAll(): Promise<void> {
     const s = mems.get(row.id);
     if (!s) continue;
     s.backoffUntilMs = row.backoff_until ? Date.parse(row.backoff_until) : 0;
-    s.backoffCount = row.backoff_count ?? 0;
+    // backoff_count is shared: 429 attempts when rate_limited, consecutive 403s when blocked.
+    s.backoffCount = row.monitoring_status === "rate_limited" ? (row.backoff_count ?? 0) : 0;
+    s.count403 = row.monitoring_status === "blocked" ? (row.backoff_count ?? 0) : 0;
     s.needsRecovery = row.monitoring_status !== "ok";
     s.lastSig = JSON.stringify([row.status, row.showtimes, row.booking_url]);
   }
@@ -215,7 +217,7 @@ async function persistFailure(movie: Movie, s: Mem, status: "degraded" | "rate_l
     p_backoff_count: count,
   });
   if (error) console.error("record_failure:", movie.id, error.message);
-  console.warn(`${movie.id}: monitoring ${status}; backing off ${seconds}s`);
+  if (seconds > 0) console.warn(`${movie.id}: monitoring ${status}; backing off ${seconds}s`);
 }
 
 // Errors never change availability: the last valid state stays untouched in the database.
@@ -243,11 +245,12 @@ async function rateLimited(movie: Movie, s: Mem, res: Response): Promise<Out> {
   return { ok: false, reason: "http_429", backoff_seconds: Math.ceil(seconds) };
 }
 
+// The consecutive-403 count is persisted (in backoff_count) so it survives isolate restarts.
+// After 3 in a row this page is left alone for an hour. We never try to get around the block.
 async function forbidden(movie: Movie, s: Mem): Promise<Out> {
   s.count403++;
-  if (s.count403 >= 3) {
-    await persistFailure(movie, s, "blocked", 3600, s.count403); // pause this page for 1 hour
-    return { ok: false, reason: "blocked_paused_1h" };
-  }
-  return { ok: false, reason: "http_403", count: s.count403 };
+  const pause = s.count403 >= 3;
+  await persistFailure(movie, s, "blocked", pause ? 3600 : 0, s.count403);
+  s.backoffCount = 0;
+  return pause ? { ok: false, reason: "blocked_paused_1h" } : { ok: false, reason: "http_403", count: s.count403 };
 }
