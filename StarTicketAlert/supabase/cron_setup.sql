@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Star Ticket Alert - cron setup (run ONCE in the Supabase SQL editor)
--- Run AFTER: schema migration applied, `check-tickets` function deployed,
---            and CRON_SECRET set via `supabase secrets set`.
+-- Run AFTER: schema migrations applied, `check-tickets` function deployed,
+--            and CRON_SECRET set as an Edge Function secret.
 --
 -- 1) Store the two values in Vault (replace the placeholders, run once):
 --
@@ -11,7 +11,8 @@
 -- 2) Then run everything below.
 -- ============================================================================
 
--- ONE scheduler, ONE function, every minute.
+-- ONE scheduler, ONE function, every minute. The function checks both movie pages
+-- one after the other, so the HTTP timeout allows for two sequential fetches.
 select cron.schedule(
   'check-tickets-every-minute',
   '* * * * *',
@@ -24,7 +25,7 @@ select cron.schedule(
                  'x-cron-secret', (select decrypted_secret from vault.decrypted_secrets where name = 'cron_secret')
                ),
     body    := '{}'::jsonb,
-    timeout_milliseconds := 10000
+    timeout_milliseconds := 25000
   );
   $$
 );
