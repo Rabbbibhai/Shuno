@@ -19,17 +19,18 @@ object Notifier {
     const val CH_ALERT = "ticket_alerts"
     const val CH_MONITOR = "monitoring"
     const val ID_MONITOR = 1001
-    const val ID_ALERT = 2001
+    const val ID_ALERT_BASE = 2100 // + movie index, so each movie has its own notification
     const val ID_TEST = 2002
 
-    const val TITLE = "Avengers: Doomsday Tickets Available!"
     const val BODY = "Tickets are now available at Star Cineplex."
+
+    fun alertTitle(movieTitle: String) = "$movieTitle Tickets Available!"
 
     fun ensureChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_ALERT, "Ticket alerts", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "Alerts when Avengers: Doomsday tickets become available"
+                description = "Alerts when monitored movies' tickets become available"
             }
         )
         nm.createNotificationChannel(
@@ -47,24 +48,31 @@ object Notifier {
         hasPermission(ctx) && NotificationManagerCompat.from(ctx).areNotificationsEnabled()
 
     /** Only ever open https Star Cineplex pages; anything else falls back to the movie page. */
-    fun safeBookingUrl(url: String?): String {
-        if (url == null || !url.startsWith("https://")) return Config.MOVIE_URL
-        val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return Config.MOVIE_URL
-        return if (host == "starcineplex.com" || host.endsWith(".starcineplex.com")) url else Config.MOVIE_URL
+    fun safeBookingUrl(url: String?, fallback: String = Config.MOVIES[0].url): String {
+        if (url == null || !url.startsWith("https://")) return fallback
+        val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return fallback
+        return if (host == "starcineplex.com" || host.endsWith(".starcineplex.com")) url else fallback
     }
 
     @SuppressLint("MissingPermission")
-    fun notifyTicketsAvailable(ctx: Context, bookingUrl: String?, test: Boolean = false): Boolean {
+    fun notifyTicketsAvailable(
+        ctx: Context,
+        bookingUrl: String?,
+        test: Boolean = false,
+        movieId: String = Config.MOVIES[0].id,
+    ): Boolean {
         if (!canNotify(ctx)) return false
         ensureChannels(ctx)
-        val open = Intent(Intent.ACTION_VIEW, Uri.parse(safeBookingUrl(bookingUrl)))
+        val def = Config.movieDef(movieId)
+        val index = Config.MOVIES.indexOfFirst { it.id == def.id }.coerceAtLeast(0)
+        val open = Intent(Intent.ACTION_VIEW, Uri.parse(safeBookingUrl(bookingUrl, def.url)))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pi = PendingIntent.getActivity(
-            ctx, if (test) 1 else 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            ctx, if (test) 100 else index, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val n = NotificationCompat.Builder(ctx, CH_ALERT)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(TITLE)
+            .setContentTitle(alertTitle(def.title))
             .setContentText(BODY)
             .setStyle(NotificationCompat.BigTextStyle().bigText(BODY))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -72,7 +80,7 @@ object Notifier {
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        NotificationManagerCompat.from(ctx).notify(if (test) ID_TEST else ID_ALERT, n)
+        NotificationManagerCompat.from(ctx).notify(if (test) ID_TEST else ID_ALERT_BASE + index, n)
         return true
     }
 
@@ -88,8 +96,8 @@ object Notifier {
         )
         return NotificationCompat.Builder(ctx, CH_MONITOR)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Watching Avengers: Doomsday")
-            .setContentText("Checking for tickets every 60 seconds")
+            .setContentTitle("Watching ${Config.MOVIES.size} movies")
+            .setContentText("${Config.MOVIES.joinToString(" · ") { it.title }} — checked every 60 s")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
