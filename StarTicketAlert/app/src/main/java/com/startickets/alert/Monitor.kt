@@ -29,7 +29,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
-/** One poll = one lightweight request to Supabase + dedupe-safe notification. Never overlaps. */
+/** One poll = one lightweight request (all movies) + dedupe-safe notifications. Never overlaps. */
 object PollProcessor {
     private val mutex = Mutex()
 
@@ -46,9 +46,9 @@ object PollProcessor {
                     is FetchResult.Fresh -> {
                         prefs.cachedJson = result.raw
                         StatusStore.update {
-                            it.copy(movie = result.movie, networkError = null, lastAppCheckMs = now)
+                            it.copy(movies = result.movies, networkError = null, lastAppCheckMs = now)
                         }
-                        maybeNotify(app, prefs, result.movie)
+                        result.movies.forEach { maybeNotify(app, prefs, it) }
                     }
                     FetchResult.NotModified ->
                         StatusStore.update { it.copy(networkError = null, lastAppCheckMs = now) }
@@ -61,12 +61,14 @@ object PollProcessor {
         }
     }
 
-    /** Notify once per ticket release: keyed by the backend's event id. */
+    /** Notify once per ticket release of each movie: keyed by the backend's event id. */
     private fun maybeNotify(app: Context, prefs: Prefs, movie: MovieStatus) {
         val eventId = movie.eventId ?: return
         if (!movie.isAvailable || !prefs.notificationsEnabled) return
-        if (eventId == prefs.lastNotifiedEventId) return
-        if (Notifier.notifyTicketsAvailable(app, movie.bookingUrl)) prefs.lastNotifiedEventId = eventId
+        if (eventId == prefs.lastNotifiedEventId(movie.id)) return
+        if (Notifier.notifyTicketsAvailable(app, movie.bookingUrl, movieId = movie.id)) {
+            prefs.setLastNotifiedEventId(movie.id, eventId)
+        }
     }
 }
 
